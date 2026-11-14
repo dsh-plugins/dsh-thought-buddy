@@ -4,5 +4,7 @@
 # 以 loader entry name 作为包名解析 dsh.client 声明与 exports["./client"]，
 # 浏览器半区随之以 /plugins/@dsh-plugin/dsh-thought-buddy/client.js 加载。
 - insert:
+    - id: dsh-thought-buddy-loader-check
+      name: '@dsh-plugin/dsh-thought-buddy/loader-check'
     - id: thought-buddy
       name: '@dsh-plugin/dsh-thought-buddy'
