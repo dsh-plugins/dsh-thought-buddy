@@ -14,6 +14,7 @@
  * ========================================================================== */
 import { TB_EXPRESSIONS, TB_SHAPES, TB_STATES } from './data.js';
 import type { TbExpression, TbEyeRing, TbPoint, TbShape } from './data.js';
+import { mountPluginConfig } from '@dsh-plugin/dsh-config-api/client';
 
 'use strict';
 
@@ -561,7 +562,7 @@ function tbMountAvatar(mount: Element, cfg: TbConfig, onExpression?: () => void)
   return tbRunAvatar(engine, onExpression);
 }
 
-/** 在 dshLoader.ui 提供的挂载节点里渲染 emoji 轮播。 */
+/** 在挂载节点里渲染 emoji 轮播。 */
 function tbMountEmoji(mount: Element, cfg: TbConfig): TbHandle {
   const span = document.createElement('span');
   span.setAttribute('data-thought-buddy', 'emoji');
@@ -591,9 +592,9 @@ function tbMountEmoji(mount: Element, cfg: TbConfig): TbHandle {
   return { stop: () => clearInterval(timer) };
 }
 
-/* ====================== dshLoader.ui slot 注入 ====================== */
+/* ====================== 自托管 DOM 锚点挂载 ====================== */
 
-/** dshLoader.ui 中本插件用到的最小面（避免为纯脚本引入类型依赖）。 */
+/** DOM 状态条锚点与挂载点管理器。 */
 interface TbUiApi {
   defineAnchor(
     name: string,
@@ -607,6 +608,137 @@ interface TbUiApi {
       render: (mount: HTMLElement, host: Element) => (() => void) | void;
     },
   ): () => void;
+}
+
+function createDomAnchorUi(): TbUiApi {
+  type AnchorSpec = { describe?: string; find: () => Iterable<Element>; insert: 'prepend' };
+  type MountSpec = {
+    id: string;
+    when?: (host: Element) => boolean;
+    render: (mount: HTMLElement, host: Element) => (() => void) | void;
+  };
+  interface ActiveInstance {
+    node: HTMLElement;
+    cleanup: (() => void) | void;
+  }
+  interface MountEntry {
+    anchor: string;
+    spec: MountSpec;
+    instances: Map<Element, ActiveInstance>;
+  }
+
+  const anchors = new Map<string, AnchorSpec>([
+    ['conversation.status', {
+      describe: '对话状态条',
+      find: () => {
+        const scoped = document.querySelectorAll('[data-conversation-scroll] [role="status"]');
+        return scoped.length > 0 ? scoped : document.querySelectorAll('[role="status"]');
+      },
+      insert: 'prepend',
+    }],
+  ]);
+  const mounts = new Map<symbol, MountEntry>();
+  let observer: MutationObserver | undefined;
+  let scheduled = false;
+
+  const disposeEntryInstances = (entry: MountEntry): void => {
+    for (const [host, inst] of entry.instances) {
+      if (typeof inst.cleanup === 'function') inst.cleanup();
+      inst.node.remove();
+      entry.instances.delete(host);
+    }
+  };
+
+  const syncMount = (entry: MountEntry): void => {
+    const anchorSpec = anchors.get(entry.anchor);
+    if (!anchorSpec) {
+      disposeEntryInstances(entry);
+      return;
+    }
+    const matched = new Set<Element>();
+    for (const host of anchorSpec.find()) {
+      if (typeof entry.spec.when === 'function' && !entry.spec.when(host)) continue;
+      matched.add(host);
+    }
+    for (const [host, inst] of entry.instances) {
+      if (!matched.has(host) || !inst.node.isConnected) {
+        if (typeof inst.cleanup === 'function') inst.cleanup();
+        inst.node.remove();
+        entry.instances.delete(host);
+      }
+    }
+    for (const host of matched) {
+      if (entry.instances.has(host)) continue;
+      const node = document.createElement('span');
+      node.setAttribute('data-thought-buddy-slot', entry.spec.id);
+      const first = (host as { firstChild?: ChildNode | null; children?: ArrayLike<Node> }).firstChild
+        ?? (host as { children?: ArrayLike<Node> }).children?.[0]
+        ?? null;
+      host.insertBefore(node, first);
+      const cleanup = entry.spec.render(node, host);
+      entry.instances.set(host, { node, cleanup });
+    }
+  };
+
+  const syncAll = (): void => {
+    scheduled = false;
+    for (const entry of mounts.values()) {
+      syncMount(entry);
+    }
+  };
+
+  const ensureObserver = (): void => {
+    if (observer || mounts.size === 0) return;
+    const root = document.body ?? document.documentElement;
+    if (!root) return;
+    observer = new MutationObserver(() => {
+      if (scheduled || mounts.size === 0) return;
+      scheduled = true;
+      void Promise.resolve().then(() => {
+        if (scheduled) syncAll();
+      });
+    });
+    observer.observe(root, { childList: true, subtree: true });
+  };
+
+  const maybeStopObserver = (): void => {
+    if (mounts.size > 0) return;
+    scheduled = false;
+    observer?.disconnect();
+    observer = undefined;
+  };
+
+  return {
+    defineAnchor(anchorName, spec) {
+      anchors.set(anchorName, spec);
+      for (const entry of mounts.values()) {
+        if (entry.anchor === anchorName) syncMount(entry);
+      }
+      return () => {
+        for (const [token, entry] of [...mounts.entries()]) {
+          if (entry.anchor !== anchorName) continue;
+          disposeEntryInstances(entry);
+          mounts.delete(token);
+        }
+        anchors.delete(anchorName);
+        maybeStopObserver();
+      };
+    },
+    mount(anchorName, spec) {
+      const token = Symbol(spec.id);
+      const entry: MountEntry = { anchor: anchorName, spec, instances: new Map() };
+      mounts.set(token, entry);
+      syncMount(entry);
+      ensureObserver();
+      return () => {
+        const current = mounts.get(token);
+        if (!current) return;
+        disposeEntryInstances(current);
+        mounts.delete(token);
+        maybeStopObserver();
+      };
+    },
+  };
 }
 
 const TB_RUNNING_ANCHOR = 'thought-buddy.running';
@@ -694,7 +826,7 @@ function tbStart(ui: TbUiApi, cfg: TbConfig): () => void {
     find: () => document.querySelectorAll('[data-chat-running]:not([data-holding]) > [class*="_runningContent"]'),
     insert: 'prepend',
   });
-  ui.mount(TB_RUNNING_ANCHOR, {
+  const stopRunning = ui.mount(TB_RUNNING_ANCHOR, {
     id: 'thought-buddy:running',
     render: (mount, host) => tbMountRunning(mount, host, cfg),
   });
@@ -732,6 +864,7 @@ function tbStart(ui: TbUiApi, cfg: TbConfig): () => void {
   });
   return () => {
     stopLegacy();
+    stopRunning();
     removeAnchor();
     removeStyles();
   };
@@ -739,39 +872,35 @@ function tbStart(ui: TbUiApi, cfg: TbConfig): () => void {
 
 /* ========================= 插件入口 ========================= */
 
-/**
- * cordis 服务依赖：`dshLoaderUi` 由 @dsh-plugin/dsh-loader 的浏览器半区
- * `ctx.provide('dshLoaderUi', ui)` 提供。声明它有两个作用：cordis 保证 loader
- * 先激活（`dsh.client.immediately` 只保证工厂已注册，不保证 apply 已跑），并且
- * loader 缺席时本插件不会激活，而不是崩在 undefined 上。
- *
- * 注意：这里的 inject 是 cordis 服务名，与 package.json 的 dsh.client.inject
- * （客户端模块依赖声明，用包名）不是一回事。
- */
-const inject: unknown[] = ['dshLoaderUi'];
+export const name = '@dsh-plugin/dsh-thought-buddy';
+export const inject: readonly string[] = ['slots'];
 
 /** 客户端 cordis Context 的最小结构。 */
 interface TbClientContext {
-  effect(callback: () => () => void): unknown;
-  dshLoaderUi?: TbUiApi;
-  get?(name: string): unknown;
+  effect(callback: () => (() => void) | void): unknown;
+  slots?: Parameters<typeof mountPluginConfig>[0]['slots'];
+  get?(key: string): unknown;
 }
 
-export { inject };
-
 export async function apply(ctx: TbClientContext) {
-  const ui = ctx.dshLoaderUi ?? (ctx.get?.('dshLoaderUi') as TbUiApi | undefined);
-  if (!ui) return;
-  const client = (window as unknown as { __dshLoader__: { config: {
-    read(id: string): Promise<{ value: TbConfig }>;
-    subscribe(listener: () => void): () => void;
-  } } }).__dshLoader__.config;
+  const slots = ctx.slots ?? (ctx.get?.('slots') as Parameters<typeof mountPluginConfig>[0]['slots'] | undefined);
+  const clientCtx: Parameters<typeof mountPluginConfig>[0] = {
+    ...(slots ? { slots } : {}),
+    get: key => ctx.get?.(key) ?? (key === 'slots' ? slots : undefined),
+    effect: fn => ctx.effect(() => fn() ?? (() => {})),
+  };
+  const mounted = mountPluginConfig(clientCtx, {
+    id: 'dsh-thought-buddy',
+    packageName: name,
+  });
+  const ui = createDomAnchorUi();
+  const client = mounted.client;
   let disposed = false, revision = 0, stop = () => {};
   const refresh = async () => {
     const generation = ++revision;
     const view = await client.read('dsh-thought-buddy');
     if (disposed || generation !== revision) return;
-    const { value } = view;
+    const value = view.value as Partial<TbConfig>;
     const replaceText = value.replaceText ?? value.enabled ?? defaults.replaceText;
     stop(); stop = tbStart(ui, { ...defaults, ...value, replaceText });
   };

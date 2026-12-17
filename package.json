@@ -5,7 +5,6 @@
   "type": "module",
   "main": "lib/index.js",
   "exports": {
-    "./loader-check": "./loader-check.mjs",
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./package.json": "./package.json",
@@ -13,7 +12,6 @@
     "./icon": "./icon.svg"
   },
   "files": [
-    "loader-check.mjs",
     "lib",
     "src",
     "cordis.patch.yml",
@@ -36,7 +34,8 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.3"
   },
   "repository": {
     "type": "git",
@@ -52,7 +51,7 @@
     },
     "client": {
       "inject": [
-        "@dsh-plugin/dsh-loader"
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
       ],
       "platform": "web"
     }
@@ -66,12 +65,20 @@
     "avatar",
     "emoji"
   ],
+  "dependencies": {
+    "@dsh-plugin/dsh-config-api": "^0.1.1"
+  },
   "peerDependencies": {
-    "@dsh-plugin/dsh-loader": "^2.0.0-dev.42783642741"
+    "@deepseek-ai/cordis": "^4.2.1"
   },
   "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.1",
+    "@types/node": "^24.13.3",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsdown": "^0.22.14",
-    "typescript": "^7.0.2",
-    "@dsh-plugin/dsh-loader": "2.0.0-dev.42783642741"
+    "typescript": "^5.9.3"
   }
 }

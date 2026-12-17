@@ -1,4 +1,4 @@
-import { defineConfig } from '@dsh-plugin/dsh-loader/config';
+import { defineConfig } from '@dsh-plugin/dsh-config-api/host';
 import { defaults } from './config.js';
 export const template = defineConfig({ id: 'dsh-thought-buddy', packageName: '@dsh-plugin/dsh-thought-buddy', title: '思考搭子', fields: [
   { type: 'boolean', key: 'enabled', label: '启用小伙伴动画', default: defaults.enabled },

@@ -45,9 +45,8 @@ class FakeNode {
   /**
    * 与真实 DOM 一致地向下传播：祖先脱离文档，后代的 isConnected 也随之为 false。
    *
-   * 这一点在迁移到 dshLoader.ui 之后变得重要——rAF 循环的存活基准从「状态条」
-   * 改成了「loader 提供的挂载节点」（既能感知宿主脱离，也能感知 React 只清空了
-   * 宿主子节点）。若桩不传播，测试会误判动画没有自停。
+   * rAF 循环的存活基准基于宿主挂载节点（既能感知宿主脱离，也能感知 React 只
+   * 清空了宿主子节点）。若桩不传播，测试会误判动画没有自停。
    */
   get isConnected() {
     if (this._detached) return false
@@ -126,6 +125,7 @@ function createHarness({ now = () => Date.now(), running = false } = {}) {
 
   const context = {
     console,
+    AbortController,
     window: {
       __ModuleLoader__: {
         load(declaration) { context.declaration = declaration },
@@ -138,7 +138,11 @@ function createHarness({ now = () => Date.now(), running = false } = {}) {
       head: new FakeNode('head'),
       documentElement: new FakeNode('html'),
       querySelector: () => null,
-      querySelectorAll: (sel) => (running && sel.includes('_runningContent') ? [fakeRoot] : []),
+      querySelectorAll: (sel) => {
+        if (sel.includes('_runningContent')) return running ? [fakeRoot] : []
+        if (sel.includes('[role="status"]')) return [running ? announcement : fakeRoot]
+        return []
+      },
     },
     localStorage: { getItem: () => null },
     matchMedia: () => ({ matches: false }),
@@ -158,6 +162,40 @@ function createHarness({ now = () => Date.now(), running = false } = {}) {
         this.nodes.clear()
       }
     },
+    fetch: (url) => {
+      if (typeof context.fetchRead === 'function') return context.fetchRead(url)
+      return Promise.resolve({
+        status: 200,
+        json: async () => ({
+          ok: true,
+          value: {
+            template: { id: 'dsh-thought-buddy' },
+            revision: 0,
+            value: { ...context.preferences },
+          },
+        }),
+      })
+    },
+    EventSource: class {
+      listeners = new Map()
+      constructor() {
+        context.configChanged = () => {
+          for (const fn of this.listeners.get('change') ?? []) fn()
+        }
+      }
+      addEventListener(eventName, fn) {
+        let list = this.listeners.get(eventName)
+        if (!list) {
+          list = new Set()
+          this.listeners.set(eventName, list)
+        }
+        list.add(fn)
+      }
+      close() {
+        this.listeners.clear()
+        context.configChanged = undefined
+      }
+    },
     Date,
     Math,
     JSON,
@@ -165,71 +203,70 @@ function createHarness({ now = () => Date.now(), running = false } = {}) {
     Map,
   }
   context.preferences = { enabled: true, mode: 'avatar', size: 18, emojis: ['🤿','🫧'] }
-  context.window.__dshLoader__ = { config: {
-    read: async () => ({ value: context.preferences }),
-    subscribe: listener => { context.configChanged = listener; return () => { context.configChanged = undefined } },
-  } }
   createContext(context)
-
-  /**
-   * dshLoader.ui 的最小替身。
-   *
-   * 插件不再自己观察 DOM，而是向 loader 注册一个 slot，因此这里忠实复刻
-   * ui.mount 对插件可见的那部分语义：解析锚点得到宿主 → 过 when 判定 → 创建带
-   * data-dshl-slot 的挂载节点并按 prepend 放置 → 调 render(mount, host) → 返回
-   * 执行 cleanup 的 disposer。
-   *
-   * 观察器、rAF 合流与自愈补回属于 loader 的职责，由 dsh-loader 自己的 jsdom
-   * 测试覆盖，不在本产物校验范围内。
-   */
-  const anchors = new Map([
-    ['conversation.status', { find: () => [running ? announcement : fakeRoot] }],
-  ])
-  const mounted = new Map()
-  const uiStub = {
-    defineAnchor(name, spec) {
-      anchors.set(name, spec)
-      return () => { mounted.get(name)?.(); anchors.delete(name) }
-    },
-    mount(anchor, spec) {
-      const hosts = anchors.get(anchor).find()
-      const cleanups = []
-      for (const host of hosts) {
-        if (typeof spec.when === 'function' && !spec.when(host)) continue
-        const mount = context.document.createElement('span')
-        mount.setAttribute('data-dshl-slot', spec.id)
-        host.insertBefore(mount, host.children[0])
-        const cleanup = spec.render(mount, host)
-        cleanups.push(() => {
-          if (typeof cleanup === 'function') cleanup()
-          mount.remove()
-        })
-      }
-      const stop = () => {
-        for (const c of cleanups) c()
-        mounted.delete(anchor)
-      }
-      mounted.set(anchor, stop)
-      return stop
-    },
-  }
 
   runInContext(bundle, context)
   if (context.declaration === undefined) throw new Error('bundle did not register via __ModuleLoader__.load')
-  // 客户端无任何 external 运行时依赖；require 桩被调用即为错误。
-  const mod = context.declaration.factory((id) => { throw new Error(`unexpected require: ${id}`) })
-  return { mod, fakeRoot, textNode, announcement, label, observers, rafQueue, timers, context, uiStub }
+  const stubReact = {
+    Component: class {},
+    PureComponent: class {},
+    createElement: () => null,
+    createContext: (initial) => ({ Provider: () => null, Consumer: () => null, _currentValue: initial }),
+    useContext: (ctx) => ctx?._currentValue,
+    forwardRef: (fn) => fn,
+    memo: (fn) => fn,
+    Fragment: Symbol('Fragment'),
+    useId: () => 'id',
+    useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useReducer: (_reducer, initial) => [initial, () => {}],
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useRef: (initial) => ({ current: initial }),
+    useSyncExternalStore: (_sub, snap) => snap(),
+  }
+  const externals = {
+    react: stubReact,
+    'react/jsx-runtime': { jsx: () => null, jsxs: () => null, Fragment: stubReact.Fragment },
+    'react-dom': {},
+    'react-dom/client': { createRoot: () => ({ render() {}, unmount() {} }) },
+    '@deepseek-ai/cordis': {},
+  }
+  const mod = context.declaration.factory((id) => {
+    if (Object.hasOwn(externals, id)) return externals[id]
+    throw new Error(`unexpected require: ${id}`)
+  })
+  const makeCtx = () => {
+    const cleanups = []
+    const slots = {
+      register: () => () => {},
+      entries: () => [],
+      subscribe: () => () => {},
+      inject: () => () => {},
+    }
+    return {
+      slots,
+      get: (key) => (key === 'slots' ? slots : undefined),
+      effect: (fn) => {
+        const dispose = fn()
+        if (typeof dispose === 'function') cleanups.push(dispose)
+        return dispose
+      },
+      dispose: () => {
+        for (const fn of cleanups.splice(0).reverse()) fn()
+      },
+    }
+  }
+  return { mod, fakeRoot, textNode, announcement, label, observers, rafQueue, timers, context, makeCtx }
 }
 
 /**
  * 找到插件渲染出的表情节点。
- *
- * 层级比迁移前多一层：loader 先在状态条里放一个 data-dshl-slot 挂载节点，插件
- * 再往其中追加 data-thought-buddy。
  */
 function buddySpan(harness, kind) {
   for (const slot of harness.fakeRoot.children) {
-    if (!slot.attrs || slot.attrs['data-dshl-slot'] === undefined) continue
+    if (!slot.attrs || slot.attrs['data-thought-buddy-slot'] === undefined) continue
     const found = slot.children.find((c) => c.attrs['data-thought-buddy'] === kind)
     if (found) return found
   }
@@ -284,21 +321,23 @@ function check(ok, label) {
   const h = createHarness()
   const { mod } = h
   check(typeof mod.apply === 'function', 'apply exported')
+  check(mod.name === '@dsh-plugin/dsh-thought-buddy', `name = ${JSON.stringify(mod.name)}`)
   check(
-    Array.isArray(mod.inject) && mod.inject.length === 1 && mod.inject[0] === 'dshLoaderUi',
-    `inject = ${JSON.stringify(mod.inject)} (declares the dshLoaderUi service)`,
+    Array.isArray(mod.inject) && mod.inject.length === 1 && mod.inject[0] === 'slots',
+    `inject = ${JSON.stringify(mod.inject)} (declares the slots service)`,
   )
 }
 
 /* ================= 2/3) 挂载与几何 ================= */
 {
   const h = createHarness()
-  let cleanup = null
-  await h.mod.apply({ effect: (fn) => { cleanup = fn(); return cleanup }, dshLoaderUi: h.uiStub })
-  check(typeof cleanup === 'function', 'effect cleanup registered')
+  const cleanups = []
+  const baseCtx = h.makeCtx()
+  await h.mod.apply({ ...baseCtx, effect: (fn) => { const d = baseCtx.effect(fn); cleanups.push(d); return d } })
+  check(cleanups.some((fn) => typeof fn === 'function'), 'effect cleanup registered')
 
   const span = buddySpan(h, 'avatar')
-  check(!!span, 'avatar span rendered into the dshLoader.ui mount node')
+  check(!!span, 'avatar span rendered into the slot mount node')
   const svg = span?.children[0]
   check(svg && svg.tagName === 'svg' && svg.attrs.viewBox === '0 0 259 259', 'svg viewBox correct')
   const g = svg?.children[0]
@@ -342,7 +381,7 @@ function check(ok, label) {
 {
   const h = createHarness()
   h.context.preferences.mode = 'emoji'
-  await h.mod.apply({ effect: (fn) => fn(), dshLoaderUi: h.uiStub })
+  await h.mod.apply(h.makeCtx())
   const span = buddySpan(h, 'emoji')
   check(!!span && !!span.textContent, `emoji mode — glyph="${span?.textContent ?? ''}"`)
 }
@@ -351,7 +390,7 @@ function check(ok, label) {
 {
   let clock = 1000
   const h = createHarness({ now: () => clock })
-  await h.mod.apply({ effect: (fn) => fn(), dshLoaderUi: h.uiStub })
+  await h.mod.apply(h.makeCtx())
 
   // 模拟 ~22s：先让 baseline 稳定（取最大眼高），再检测眨眼帧
   const events = []
@@ -395,8 +434,8 @@ function check(ok, label) {
 {
   let clock = 1000
   const h = createHarness({ now: () => clock, running: true })
-  let cleanup
-  await h.mod.apply({ effect: (fn) => { cleanup = fn() }, dshLoaderUi: h.uiStub })
+  const ctx = h.makeCtx()
+  await h.mod.apply(ctx)
   const word = buddyText(h, 'tb-word')
   const elapsed = buddyText(h, 'tb-elapsed')
   check(!!buddySpan(h, 'avatar') && h.announcement.children.length === 1, 'avatar mounts in visible running content only')
@@ -436,7 +475,7 @@ function check(ok, label) {
   switchExpression()
   for (let step = 0; step < 20 && word?.textContent; step++) fireNextTimeout(h)
   check(word?.textContent === '' && h.timers.size === 1, 'pause is pending before disposal')
-  cleanup()
+  ctx.dispose()
   check(h.timers.size === 0 && h.observers.size === 0 && !buddySpan(h, 'avatar'), 'unload cancels the pause and elapsed observation')
 }
 
@@ -444,10 +483,10 @@ function check(ok, label) {
 {
   const h = createHarness({ running: true })
   h.context.preferences = { ...h.context.preferences, enabled: true, replaceText: false, typewriter: true }
-  let cleanup
-  await h.mod.apply({ effect: fn => { cleanup = fn() }, dshLoaderUi: h.uiStub })
+  const ctx = h.makeCtx()
+  await h.mod.apply(ctx)
   check(!!buddySpan(h, 'avatar') && !buddyText(h, 'tb-word') && !buddyText(h, 'tb-elapsed'), 'avatar-only keeps the native label and clock')
-  check(h.observers.size === 0 && h.timers.size === 0, 'disabled replacement ignores the stored typewriter preference')
+  check(!h.observers.has(h.label) && !h.observers.has(h.fakeRoot) && h.timers.size === 0, 'disabled replacement ignores the stored typewriter preference')
 
   const refresh = async preferences => {
     Object.assign(h.context.preferences, preferences)
@@ -470,29 +509,42 @@ function check(ok, label) {
   await refresh({ replaceText: false, typewriter: false })
   check(h.fakeRoot.children.length === 1 && h.fakeRoot.children[0] === h.label, 'all switches off leave the native status untouched')
   check(h.timers.size === 0 && h.observers.size === 0 && h.context.document.head.children.length === 0, 'turning everything off removes timers, observers and styles')
-  cleanup()
+  ctx.dispose()
 }
 
 /* ================= live config + late completion ================= */
 {
-  const h=createHarness(); let cleanup;
-  await h.mod.apply({effect:fn=>{cleanup=fn()},dshLoaderUi:h.uiStub});
-  h.context.preferences={...h.context.preferences,enabled:false}; h.context.configChanged();
-  await new Promise(resolve=>setImmediate(resolve));
-  check(!buddySpan(h,'avatar'),'disabling through config removes mounted buddy');
+  const h = createHarness()
+  const ctx = h.makeCtx()
+  await h.mod.apply(ctx)
+  h.context.preferences = { ...h.context.preferences, enabled: false }
+  h.context.configChanged()
+  await new Promise(resolve => setImmediate(resolve))
+  check(!buddySpan(h, 'avatar'), 'disabling through config removes mounted buddy')
   check(h.textNode.textContent === 'Deep diving...', 'disabling restores the legacy status text')
-  h.context.preferences={...h.context.preferences,enabled:true,mode:'emoji'}; h.context.configChanged();
-  await new Promise(resolve=>setImmediate(resolve));
-  check(!!buddySpan(h,'emoji'),'live config switches to emoji without reloading');
-  cleanup();
-  check(!h.context.configChanged && !buddySpan(h,'emoji'),'unload unsubscribes and removes the buddy');
+  h.context.preferences = { ...h.context.preferences, enabled: true, mode: 'emoji' }
+  h.context.configChanged()
+  await new Promise(resolve => setImmediate(resolve))
+  check(!!buddySpan(h, 'emoji'), 'live config switches to emoji without reloading')
+  ctx.dispose()
+  check(!h.context.configChanged && !buddySpan(h, 'emoji'), 'unload unsubscribes and removes the buddy')
 }
 {
-  const h=createHarness(); let cleanup,resolve;
-  h.context.window.__dshLoader__.config.read=()=>new Promise(done=>{resolve=done});
-  const installing=h.mod.apply({effect:fn=>{cleanup=fn()},dshLoaderUi:h.uiStub});
-  cleanup(); resolve({value:h.context.preferences}); await installing;
-  check(!buddySpan(h,'avatar'),'a config read completing after unload cannot mount');
+  const h = createHarness()
+  let resolve
+  h.context.fetchRead = () => new Promise(done => { resolve = done })
+  const ctx = h.makeCtx()
+  const installing = h.mod.apply(ctx)
+  ctx.dispose()
+  resolve({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      value: { template: { id: 'dsh-thought-buddy' }, revision: 0, value: { ...h.context.preferences } },
+    }),
+  })
+  await installing
+  check(!buddySpan(h, 'avatar'), 'a config read completing after unload cannot mount')
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
