@@ -50,7 +50,7 @@
 
 步骤：
 1. 添加插件依赖：`dsh plugin --profile <PROFILE> add @dsh-plugin/dsh-thought-buddy`（或我 profile 对应的插件管理命令）。
-2. 验证 `node_modules/@dsh-plugin/dsh-thought-buddy` 能解析且包含构建好的 `lib/` 目录（至少 `lib/index.js` 与 `lib/client.js`）。需要 dsh-loader `^2.0.0-dev.42783642741`；构建 TypeScript 源码需要 `typescript` devDependency（先 `npm ci` / `npm install` 一次）。若产物缺失，在插件目录运行 `npm run build` 后重新添加。
+2. 验证 `node_modules/@dsh-plugin/dsh-thought-buddy` 能解析且包含构建好的 `lib/` 目录（至少 `lib/index.js` 与 `lib/client.js`）。构建 TypeScript 源码需要 `typescript` devDependency（先 `npm ci` / `npm install` 一次）。若产物缺失，在插件目录运行 `npm run build` 后重新添加。
 3. 确认 profile 清单的 `dsh.profile.bundles` 包含 `@dsh-plugin/dsh-thought-buddy` —— bundle patch（`cordis.patch.yml`）会在启动时自动插入插件行。
 4. 不要启动 profile —— 只安装与验证，然后汇报你改了什么。
 ```
@@ -74,9 +74,9 @@
 
 ## 2.0.0 配置与迁移
 
-需要 Node.js 24.9+ 和 dsh-loader `^2.0.0-dev.42783642741`。兼容 loader 明确支持的 `0.1.5`、`0.1.6`、`0.1.7`、`0.2.0`、`0.2.1`、`0.2.2` 系列及其预发布版。
+需要 Node.js `^24.22.3 || >=26.13.1` 和 DSH `^0.4.1-alpha.1`。
 
-配置由 loader 的 config-api 管理，保存到 `<profile>/config/dsh-thought-buddy/config.json`。在 `0.1.6-alpha.2` 之前打开「设置 → 插件配置」，之后在插件详情页配置。卡片默认折叠；保存后立即更新动画，无需刷新。恢复默认值只改草稿，保存后生效。
+配置由 `@dsh-plugin/dsh-config-api` 管理，保存到 `<profile>/config/dsh-thought-buddy/config.json`。在插件详情页配置。卡片默认折叠；保存后立即更新动画，无需刷新。恢复默认值只改草稿，保存后生效。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -87,7 +87,7 @@
 | `size` | `18` | 尺寸，8–64 px |
 | `emojis` | `🤿 🫧 🌊 🐙 🔍 🧠 💭` | 表情数组，至少一项 |
 
-三个开关默认开启。升级已有 2.x 配置时，缺失的 `replaceText` 沿用原有 `enabled`，因此此前关闭插件的配置会继续显示原生状态。设置页的联动禁用需要支持 `disabledWhen` 的 dsh-loader 构建。
+三个开关默认开启。升级已有 2.x 配置时，缺失的 `replaceText` 沿用原有 `enabled`，因此此前关闭插件的配置会继续显示原生状态。
 
 1.x 的浏览器 localStorage 不再读取，也不自动搬迁。请在新表单中重新设置；需要保留旧选项时手动复制。配置随当前 profile 隔离，卸载插件保留文件。插件卸载会取消配置订阅及动画；未完成的配置读取不会重新挂载。
 
